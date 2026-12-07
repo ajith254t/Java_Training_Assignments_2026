@@ -297,3 +297,298 @@ SELECT
     t.available
 FROM `user` u
 LEFT JOIN technicians t ON u.technicians_technician_id = t.technician_id;
+-- PROCEDURES ----------------------------------------------------------------------------------------------------------------------------------------------------------
+--  1.Login 
+USE smart_building_db;
+
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS login$$
+
+CREATE PROCEDURE login(
+    IN p_username VARCHAR(100),
+    IN p_password VARCHAR(255),
+    OUT p_role VARCHAR(50)
+)
+BEGIN
+    DECLARE v_password VARCHAR(255);
+    DECLARE v_role VARCHAR(50);
+    DECLARE v_is_active BOOLEAN;
+
+    SELECT password, roles, isActive
+    INTO v_password, v_role, v_is_active
+    FROM `user`
+    WHERE username = p_username
+    LIMIT 1;
+
+    IF v_password IS NULL OR p_password <> v_password THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid credentials';
+    END IF;
+
+    IF COALESCE(v_is_active, FALSE) = FALSE THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'User is disabled';
+    END IF;
+
+    SET p_role = v_role;
+END$$
+DELIMITER ;
+ -- 2.SignUp ( NEW ADMIN or NEW TECHNICIAN )
+ USE smart_building_db;
+
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS signup$$
+
+CREATE PROCEDURE signup(
+    IN p_username VARCHAR(255),
+    IN p_password VARCHAR(255),
+    IN p_role VARCHAR(50)
+)
+BEGIN
+    DECLARE v_user_count INT DEFAULT 0;
+    DECLARE v_clean_role VARCHAR(50);
+
+    SET v_clean_role = UPPER(TRIM(p_role));
+
+    IF v_clean_role NOT IN ('ADMIN', 'TECHNICIAN') THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Invalid role. Must be ADMIN or TECHNICIAN';
+    END IF;
+
+    SELECT COUNT(*)
+    INTO v_user_count
+    FROM `user`
+    WHERE username = p_username;
+
+    IF v_user_count > 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Username already exists';
+    END IF;
+
+    START TRANSACTION;
+
+    INSERT INTO `user` (username, password, roles, technicians_technician_id, isActive)
+    VALUES (p_username, p_password, v_clean_role, NULL, TRUE);
+
+    COMMIT;
+END$$
+DELIMITER ;
+
+-- 3.log_sensor_reading
+USE smart_building_db;
+
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS log_sensor_reading$$
+
+CREATE PROCEDURE log_sensor_reading(
+    IN p_device_id INT,
+    IN p_energy_kwh DECIMAL(10, 3),
+    IN p_timestamp DATETIME
+)
+BEGIN
+    DECLARE v_device_count INT DEFAULT 0;
+
+    -- Validate device exists
+    SELECT COUNT(*)
+    INTO v_device_count
+    FROM devices
+    WHERE device_id = p_device_id;
+
+    IF v_device_count = 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Device not found';
+    END IF;
+
+    -- Validate non-negative energy reading
+    IF p_energy_kwh IS NULL OR p_energy_kwh < 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Energy reading must be zero or greater';
+    END IF;
+
+    INSERT INTO sensor_readings (device_id, energy_kwh, recorded_at)
+    VALUES (p_device_id, p_energy_kwh, COALESCE(p_timestamp, NOW()));
+END$$
+DELIMITER ;
+
+-- 4.get_device_energy
+USE smart_building_db;
+
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS get_device_energy$$
+
+CREATE PROCEDURE get_device_energy(
+    IN p_device_id INT,
+    OUT p_total_kwh DECIMAL(12, 3)
+)
+BEGIN
+    DECLARE v_device_count INT DEFAULT 0;
+
+    -- Check if device exists
+    SELECT COUNT(*)
+    INTO v_device_count
+    FROM devices
+    WHERE device_id = p_device_id;
+
+    IF v_device_count = 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Device not found';
+    END IF;
+
+    -- Sum all logged energy_kwh for the device (0 if none yet)
+    SELECT COALESCE(SUM(energy_kwh), 0)
+    INTO p_total_kwh
+    FROM sensor_readings
+    WHERE device_id = p_device_id;
+END$$
+DELIMITER ;
+
+-- 5.get_building_energy
+USE smart_building_db;
+
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS get_building_energy$$
+
+CREATE PROCEDURE get_building_energy()
+BEGIN
+    SELECT
+        b.building_id,
+        b.name AS building_name,
+        COUNT(DISTINCT d.device_id) AS device_count,
+        COALESCE(SUM(sr.energy_kwh), 0) AS total_kwh
+    FROM buildings b
+    LEFT JOIN zones z
+        ON b.building_id = z.building_id
+    LEFT JOIN devices d
+        ON z.zone_id = d.zone_id
+    LEFT JOIN sensor_readings sr
+        ON d.device_id = sr.device_id
+    GROUP BY b.building_id, b.name
+    ORDER BY b.building_id;
+END$$
+DELIMITER ;
+
+-- 6.assign_work_order
+USE smart_building_db;
+
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS assign_work_order$$
+
+CREATE PROCEDURE assign_work_order(
+    IN p_alert_id INT,
+    IN p_technician_id INT,
+    OUT p_work_order_id INT
+)
+BEGIN
+    DECLARE v_alert_status VARCHAR(50);
+    DECLARE v_tech_count INT DEFAULT 0;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    -- Validate alert exists and is still OPEN
+    SELECT status
+    INTO v_alert_status
+    FROM alerts
+    WHERE alert_id = p_alert_id
+    LIMIT 1;
+
+    IF v_alert_status IS NULL THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Alert not found';
+    END IF;
+
+    IF UPPER(TRIM(v_alert_status)) <> 'OPEN' THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Only OPEN alerts can be assigned';
+    END IF;
+
+    -- Validate technician exists
+    SELECT COUNT(*)
+    INTO v_tech_count
+    FROM technicians
+    WHERE technician_id = p_technician_id;
+
+    IF v_tech_count = 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Technician not found';
+    END IF;
+
+    START TRANSACTION;
+
+    -- Create work order
+    INSERT INTO work_orders (alert_id, technician_id, status, assigned_at)
+    VALUES (p_alert_id, p_technician_id, 'ASSIGNED', NOW());
+
+    SET p_work_order_id = LAST_INSERT_ID();
+
+    -- Update alert status so it cannot be double-assigned
+    UPDATE alerts
+    SET status = 'IN_PROGRESS'
+    WHERE alert_id = p_alert_id;
+
+    COMMIT;
+END$$
+DELIMITER ;
+
+-- 7.complete_work_order
+USE smart_building_db;
+
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS complete_work_order$$
+
+CREATE PROCEDURE complete_work_order(
+    IN p_work_order_id INT
+)
+BEGIN
+    DECLARE v_alert_id INT;
+    DECLARE v_wo_status VARCHAR(50);
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    -- Fetch work order details
+    SELECT alert_id, status
+    INTO v_alert_id, v_wo_status
+    FROM work_orders
+    WHERE work_order_id = p_work_order_id
+    LIMIT 1;
+
+    IF v_wo_status IS NULL THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Work order not found';
+    END IF;
+
+    IF UPPER(TRIM(v_wo_status)) = 'COMPLETED' THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Work order is already completed';
+    END IF;
+
+    START TRANSACTION;
+
+    -- Mark work order completed
+    UPDATE work_orders
+    SET status = 'COMPLETED',
+        completed_at = NOW()
+    WHERE work_order_id = p_work_order_id;
+
+    -- Resolve the linked alert
+    IF v_alert_id IS NOT NULL THEN
+        UPDATE alerts
+        SET status = 'RESOLVED'
+        WHERE alert_id = v_alert_id;
+    END IF;
+
+    COMMIT;
+END$$
+DELIMITER ;
